@@ -113,13 +113,30 @@ jobs:
           go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@${{ env.PROTOC_GEN_GO_GRPC_VERSION }}
       - name: Proto üret
         run: make proto
-      # Şema, gömülü goose migrasyonlarıyla kurulur (db/postgres/migrations).
-      - name: DB şeması (goose up)
+      # kut yalnız bootstrap süper kullanıcısıdır; veritabanı sahibi kut_owner'dır ve
+      # migrasyonlar süper kullanıcı olmadan onunla çalışır.
+      - name: DB rolleri (sahip rolü)
+        run: |
+          PGCID="$(docker ps --filter ancestor=postgres:16 --format '{{.ID}}' | head -1)"
+          if [ -z "$PGCID" ]; then echo "postgres servis konteyneri bulunamadı"; exit 1; fi
+          docker exec -i "$PGCID" psql -U kut -d kut -v ON_ERROR_STOP=1 -q < scripts/ci-db-bootstrap.sql
+      # Şema, gömülü goose migrasyonlarıyla kurulur; KUT_MIGRATE_DATABASE_URL öncelikli olduğundan
+      # migrasyonlar kut_owner ile uygulanır.
+      - name: DB şeması (goose up, sahip rolüyle)
         env:
           KUT_DATABASE_URL: postgres://kut:kut@localhost:5432/kut?sslmode=disable
+          KUT_MIGRATE_DATABASE_URL: postgres://kut_owner:kut@localhost:5432/kut?sslmode=disable
         run: |
           go run ./server/cmd/kutctl migrate up
           go run ./server/cmd/kutctl migrate status
+      # kut_app'i migrasyon yaratır; giriş yetkisi ondan sonra verilir. Nesne sahipliği doğrulanır.
+      - name: DB uygulama girişi + sahiplik doğrulaması
+        run: |
+          PGCID="$(docker ps --filter ancestor=postgres:16 --format '{{.ID}}' | head -1)"
+          docker exec -i "$PGCID" psql -U kut -d kut -v ON_ERROR_STOP=1 -q < scripts/ci-db-bootstrap.sql
+          NOT_OWNED="$(docker exec -i "$PGCID" psql -U kut -d kut -tA -c "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tableowner <> 'kut_owner'")"
+          echo "sahibi kut_owner olmayan tablo sayısı: $NOT_OWNED"
+          [ "$NOT_OWNED" = "0" ]
       # smoke-test.sh, KUT_DATABASE_URL görünce migrasyonları uygular, admin tohumlar ve
       # tüm zinciri GERÇEK PostgreSQL'e karşı çalıştırır (pgx yolu). psql'i apt ile
       # kurmak yerine postgres SERVİS KONTEYNERİNDEKİ psql'i docker-exec ile kullanır
@@ -138,7 +155,61 @@ jobs:
       - name: DB kiracı-duvarı entegrasyon testleri
         env:
           KUT_DATABASE_URL: postgres://kut:kut@localhost:5432/kut?sslmode=disable
-        run: go test -count=1 -run PG -v ./server/internal/db/ ./server/internal/dbmigrate/
+        run: go test -count=1 -run PG -v ./server/internal/db/
+
+      # Geçici veritabanlarını ve tohum satırlarını kut_owner, sorguları kut_app girişi çalıştırır.
+      - name: DB migrasyon testleri (kut_app girişi)
+        env:
+          KUT_DATABASE_URL: postgres://kut_app:kut@localhost:5432/kut?sslmode=disable
+          KUT_TEST_OWNER_DATABASE_URL: postgres://kut_owner:kut@localhost:5432/kut?sslmode=disable
+        run: go test -count=1 -run PG -v ./server/internal/dbmigrate/
+
+  db-app-role:
+    name: DB app role (PostgreSQL 14/16)
+    runs-on: ubuntu-latest
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["14", "16"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_USER: kut
+          POSTGRES_PASSWORD: kut
+          POSTGRES_DB: kut
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kut"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: DB rolleri (sahip rolü)
+        run: |
+          PGCID="$(docker ps --filter ancestor=postgres:${{ matrix.pg }} --format '{{.ID}}' | head -1)"
+          if [ -z "$PGCID" ]; then echo "postgres servis konteyneri bulunamadı"; exit 1; fi
+          docker exec -i "$PGCID" psql -U kut -d kut -v ON_ERROR_STOP=1 -q < scripts/ci-db-bootstrap.sql
+      - name: DB şeması (goose up, sahip rolüyle)
+        env:
+          KUT_MIGRATE_DATABASE_URL: postgres://kut_owner:kut@localhost:5432/kut?sslmode=disable
+        run: go run ./server/cmd/kutctl migrate up
+      - name: DB uygulama girişi
+        run: |
+          PGCID="$(docker ps --filter ancestor=postgres:${{ matrix.pg }} --format '{{.ID}}' | head -1)"
+          docker exec -i "$PGCID" psql -U kut -d kut -v ON_ERROR_STOP=1 -q < scripts/ci-db-bootstrap.sql
+      - name: DB migrasyon testleri (kut_app girişi)
+        env:
+          KUT_DATABASE_URL: postgres://kut_app:kut@localhost:5432/kut?sslmode=disable
+          KUT_TEST_OWNER_DATABASE_URL: postgres://kut_owner:kut@localhost:5432/kut?sslmode=disable
+        run: go test -count=1 -run PG -v ./server/internal/dbmigrate/...
 
   enterprise-kafka:
     name: Enterprise Kafka bus (Redpanda)
