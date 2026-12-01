@@ -95,6 +95,20 @@ hiç satır görmez. Rol geçişi, kiracı bağlamının bağlanmasıyla birlikt
 ayrıca `event_logs` bölüm oluşturma/silme (`retention.go`) sahip rolüne taşınmalıdır; `kut_app`
 DDL yapamaz.
 
+## Veritabanı testlerini yerelde çalıştırma
+
+`go test -run PG ./server/internal/dbmigrate/...` gerçek bir PostgreSQL ister; bağlantı dizesi
+yoksa testler atlanır. Üç bağlantı dizesi okunur:
+
+- `KUT_TEST_OWNER_DATABASE_URL`: sahip rolü (`CREATEDB`); geçici veritabanı açar, migrasyon uygular, satır tohumlar.
+- `KUT_DATABASE_URL`: `kut_app` girişi; satır düzeyi güvenlik testleri `SET ROLE` olmadan bununla bağlanır.
+- `KUT_TEST_PLATFORM_DATABASE_URL`: platform girişi.
+
+Sahip rolü ve `kut_app` girişi için `scripts/ci-db-bootstrap.sql` kullanılabilir: süper kullanıcıyla
+bir kez migrasyondan önce, bir kez sonra çalıştırın (ikinci çalıştırma `kut_app`'e giriş yetkisi verir).
+Yalnız `KUT_DATABASE_URL` verilirse sahip bağlantısı olarak da o kullanılır; bu rol `kut_app`
+değilse satır düzeyi güvenlik testi yerelde atlanır, `CI=true` iken ise başarısız olur.
+
 ## Notlar
 
 - **Blind index (HMAC):** `*_bidx` sütunları uygulama katmanında
@@ -203,6 +217,20 @@ app.tenant_id` in every transaction) is not wired, and under `FORCE ROW LEVEL SE
 `kut_app` sees no rows. The switch happens together with that wiring. It also requires moving
 `event_logs` partition creation and removal (`retention.go`) to the owner role, because
 `kut_app` cannot run DDL.
+
+## Running the database tests locally
+
+`go test -run PG ./server/internal/dbmigrate/...` needs a real PostgreSQL; the tests skip when
+no connection string is set. Three connection strings are read:
+
+- `KUT_TEST_OWNER_DATABASE_URL`: owner role (`CREATEDB`); creates scratch databases, applies migrations, seeds rows.
+- `KUT_DATABASE_URL`: the `kut_app` login; the row-level security tests connect with it, without `SET ROLE`.
+- `KUT_TEST_PLATFORM_DATABASE_URL`: the platform login.
+
+`scripts/ci-db-bootstrap.sql` sets up the owner role and the `kut_app` login: run it as a
+superuser once before the migrations and once after (the second run gives `kut_app` its login).
+If only `KUT_DATABASE_URL` is set it doubles as the owner connection; when that role is not
+`kut_app` the row-level security test is skipped locally and fails when `CI=true`.
 
 ## Notes
 

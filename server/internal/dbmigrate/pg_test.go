@@ -1,14 +1,12 @@
 package dbmigrate
 
-// Integration tests against a real PostgreSQL. They need KUT_DATABASE_URL to point at a role that
-// may create databases, and are skipped otherwise. Each test works in its own scratch database.
+// Integration tests against a real PostgreSQL. They read the connection strings described in
+// package dbtest and are skipped when those are unset. Each test works in its own scratch
+// database, created and owned by the owner role.
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
-	"net/url"
 	"os"
 	"reflect"
 	"sort"
@@ -18,45 +16,28 @@ import (
 
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
+
+	"kut.corp/suite/server/internal/dbtest"
 )
 
-// scratchDB creates an empty database, returns a handle to it, and drops it when the test ends.
-func scratchDB(t *testing.T) (*sql.DB, context.Context) {
+// newScratch creates an empty database and returns an owner handle to it. The database is
+// dropped when the test ends.
+func newScratch(t *testing.T) (*sql.DB, context.Context, dbtest.Scratch) {
 	t.Helper()
-	dsn := os.Getenv("KUT_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("KUT_DATABASE_URL not set; PostgreSQL migration test skipped")
-	}
+	s := dbtest.NewScratch(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
-
-	admin, err := Open(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { admin.Close() })
-	b := make([]byte, 6)
-	if _, err := rand.Read(b); err != nil {
-		t.Fatal(err)
-	}
-	name := "kut_mig_" + hex.EncodeToString(b)
-	if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+name); err != nil {
-		t.Fatalf("create scratch database: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = admin.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`)
-	})
-
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.Path = "/" + name
-	db, err := Open(u.String())
+	db, err := Open(s.OwnerDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	return db, ctx, s
+}
+
+func scratchDB(t *testing.T) (*sql.DB, context.Context) {
+	t.Helper()
+	db, ctx, _ := newScratch(t)
 	return db, ctx
 }
 
@@ -185,65 +166,214 @@ func TestPGUpOverUnstampedInstall(t *testing.T) {
 	}
 }
 
+var allTablePrivileges = []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"}
+
+// expectedAppGrants lists, for every base table of the public schema, the privileges kut_app
+// holds on it. A table that is not listed fails the test, so a new table has to declare its grants.
+var expectedAppGrants = func() map[string][]string {
+	readWrite := []string{"SELECT", "INSERT", "UPDATE", "DELETE"}
+	appendOnly := []string{"SELECT", "INSERT"}
+	m := map[string][]string{
+		"audit_log":        appendOnly,
+		"evidence_custody": appendOnly,
+		"goose_db_version": nil,
+	}
+	for _, name := range strings.Fields(`devices enrollment_tokens agent_certificates policies
+		policy_rules device_policies ota_releases event_logs event_ack discovered_hosts
+		device_commands artifacts scim_users cases verify_checks tokens msp_customers admins
+		pending_wipes incidents saved_searches`) {
+		m[name] = readWrite
+	}
+	return m
+}()
+
+// knownPolicyGaps lists visibility cases the current policies do not meet. A listed case still
+// runs: it is skipped while the policies fall short and fails once they meet it, so the entry goes.
+var knownPolicyGaps = map[string]string{
+	"setting reads back empty after a committed transaction": "policy treats an empty tenant setting as a tenant",
+	"explicitly empty tenant setting":                        "policy treats an empty tenant setting as a tenant",
+}
+
 func TestPGApplicationRole(t *testing.T) {
-	db, ctx := scratchDB(t)
+	db, ctx, s := newScratch(t)
 	if _, err := Up(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	var super, bypass, login bool
+	var super, bypass bool
 	if err := db.QueryRowContext(ctx,
-		`SELECT rolsuper, rolbypassrls, rolcanlogin FROM pg_roles WHERE rolname = 'kut_app'`).
-		Scan(&super, &bypass, &login); err != nil {
+		`SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'kut_app'`).Scan(&super, &bypass); err != nil {
 		t.Fatalf("kut_app missing: %v", err)
 	}
-	if super || bypass || login {
-		t.Fatalf("kut_app must be NOSUPERUSER NOBYPASSRLS NOLOGIN: super=%v bypass=%v login=%v", super, bypass, login)
+	if super || bypass {
+		t.Fatalf("kut_app must be NOSUPERUSER NOBYPASSRLS: super=%v bypass=%v", super, bypass)
 	}
 
-	has := func(table, priv string) bool {
-		var ok bool
-		if err := db.QueryRowContext(ctx, `SELECT has_table_privilege('kut_app', $1::text, $2::text)`, table, priv).Scan(&ok); err != nil {
-			t.Fatal(err)
-		}
-		return ok
-	}
-	for _, c := range []struct {
-		table, priv string
-		want        bool
-	}{
-		{"devices", "SELECT", true}, {"devices", "INSERT", true}, {"devices", "UPDATE", true},
-		{"devices", "DELETE", true}, {"devices", "TRUNCATE", false}, {"devices", "REFERENCES", false},
-		{"event_logs", "INSERT", true},
-		{"audit_log", "SELECT", true}, {"audit_log", "INSERT", true},
-		{"audit_log", "UPDATE", false}, {"audit_log", "DELETE", false},
-		{"evidence_custody", "INSERT", true}, {"evidence_custody", "DELETE", false},
-	} {
-		if got := has(c.table, c.priv); got != c.want {
-			t.Errorf("kut_app %s on %s = %v, want %v", c.priv, c.table, got, c.want)
-		}
-	}
+	checkAppGrants(t, ctx, db)
+	checkAppRowVisibility(t, ctx, db, s)
+}
 
-	// Under forced row-level security and without a tenant setting the role sees no rows.
-	var isSuper bool
-	if err := db.QueryRowContext(ctx, `SELECT rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&isSuper); err != nil {
-		t.Fatal(err)
-	}
-	if !isSuper {
-		t.Skip("current role cannot SET ROLE kut_app; row-level security check skipped")
-	}
-	tx, err := db.BeginTx(ctx, nil)
+// checkAppGrants compares kut_app's privileges on every base table with expectedAppGrants.
+// Partitions carry no privilege for kut_app.
+func checkAppGrants(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	rows, err := db.QueryContext(ctx, `
+SELECT c.relname,
+       EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+ ORDER BY c.relname`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback() //nolint:errcheck // always rolled back
-	if _, err := tx.ExecContext(ctx, `SET LOCAL ROLE kut_app`); err != nil {
+	type table struct {
+		name      string
+		partition bool
+	}
+	var tables []table
+	for rows.Next() {
+		var tb table
+		if err := rows.Scan(&tb.name, &tb.partition); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		tables = append(tables, tb)
+	}
+	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM devices`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("kut_app without a tenant setting: rows=%d err=%v", n, err)
+	rows.Close()
+
+	seen := map[string]bool{}
+	for _, tb := range tables {
+		var want []string
+		if !tb.partition {
+			seen[tb.name] = true
+			var declared bool
+			if want, declared = expectedAppGrants[tb.name]; !declared {
+				t.Errorf("table %s is not in expectedAppGrants; declare the privileges kut_app should hold on it", tb.name)
+				continue
+			}
+		}
+		for _, priv := range allTablePrivileges {
+			var got bool
+			if err := db.QueryRowContext(ctx,
+				`SELECT has_table_privilege('kut_app', ('public.' || quote_ident($1::text))::regclass, $2::text)`,
+				tb.name, priv).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			expected := false
+			for _, w := range want {
+				expected = expected || w == priv
+			}
+			if got != expected {
+				t.Errorf("kut_app %s on %s = %v, want %v", priv, tb.name, got, expected)
+			}
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `TRUNCATE devices`); err == nil || !strings.Contains(err.Error(), "permission denied") {
+	for name := range expectedAppGrants {
+		if !seen[name] {
+			t.Errorf("expectedAppGrants lists %s, which is not a table of the public schema", name)
+		}
+	}
+}
+
+// tenantDevices returns the tenants of the devices rows visible in one transaction. A nil tenant
+// leaves the setting alone; otherwise it is set for the transaction.
+func tenantDevices(t *testing.T, ctx context.Context, conn *sql.Conn, tenant *string) []string {
+	t.Helper()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback() //nolint:errcheck // a no-op once committed
+	if tenant != nil {
+		if _, err := tx.ExecContext(ctx, `SELECT set_config('app.tenant_id', $1, true)`, *tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT tenant_id FROM devices ORDER BY tenant_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := []string{}
+	for rows.Next() {
+		var tenantID string
+		if err := rows.Scan(&tenantID); err != nil {
+			t.Fatal(err)
+		}
+		seen = append(seen, tenantID)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return seen
+}
+
+// checkAppRowVisibility logs in as kut_app (no SET ROLE) and checks which rows it can read. The
+// owner seeds a row for tenant alpha and a legacy row with an empty tenant.
+func checkAppRowVisibility(t *testing.T, ctx context.Context, owner *sql.DB, s dbtest.Scratch) {
+	t.Helper()
+	const insert = `INSERT INTO devices (hostname_encrypted, mac_address_encrypted, mac_address_bidx, tenant_id)
+		VALUES ($1, $1, $1, $2)`
+	dbtest.OwnerExec(t, owner, insert, []byte{1}, "alpha")
+	dbtest.OwnerExec(t, owner, insert, []byte{2}, "")
+
+	app, err := Open(s.AppDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.Close() })
+	conn, err := app.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var user string
+	var super, bypass bool
+	if err := conn.QueryRowContext(ctx,
+		`SELECT current_user, r.rolsuper, r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user`).
+		Scan(&user, &super, &bypass); err != nil {
+		t.Fatalf("login with %s: %v", dbtest.EnvApp, err)
+	}
+	if user != "kut_app" || super || bypass {
+		dbtest.RoleUnusable(t, "%s connects as %q (superuser=%v bypassrls=%v); the row-level security checks need the kut_app login",
+			dbtest.EnvApp, user, super, bypass)
+		return
+	}
+
+	beta, alpha, empty := "beta", "alpha", ""
+	for _, c := range []struct {
+		name   string
+		tenant *string
+		want   []string
+	}{
+		{"no tenant set", nil, []string{}},
+		{"other tenant", &beta, []string{}},
+		{"own tenant", &alpha, []string{"alpha"}},
+		{"setting reads back empty after a committed transaction", nil, []string{}},
+		{"explicitly empty tenant setting", &empty, []string{}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := tenantDevices(t, ctx, conn, c.tenant)
+			ok := reflect.DeepEqual(got, c.want)
+			if reason, known := knownPolicyGaps[c.name]; known {
+				if ok {
+					t.Fatalf("the policies now meet this expectation; remove %q from knownPolicyGaps", c.name)
+				}
+				t.Skipf("%s (visible tenants: %q)", reason, got)
+			}
+			if !ok {
+				t.Errorf("visible tenants = %q, want %q", got, c.want)
+			}
+		})
+	}
+
+	if _, err := conn.ExecContext(ctx, `TRUNCATE devices`); err == nil || !strings.Contains(err.Error(), "permission denied") {
 		t.Fatalf("TRUNCATE must be denied to kut_app, got %v", err)
 	}
 }
@@ -335,7 +465,7 @@ func TestPGOpenAppliesLockTimeout(t *testing.T) {
 		t.Fatalf("lock_timeout = %q err=%v, want 30s", got, err)
 	}
 	t.Setenv("KUT_MIGRATE_LOCK_TIMEOUT", "7s")
-	other, err := Open(os.Getenv("KUT_DATABASE_URL"))
+	other, err := Open(dbtest.OwnerDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,12 +477,12 @@ func TestPGOpenAppliesLockTimeout(t *testing.T) {
 
 // CurrentRole reports the role the connection really uses.
 func TestPGCurrentRole(t *testing.T) {
-	db, ctx := scratchDB(t)
+	db, ctx, s := newScratch(t)
 	var want string
 	if err := db.QueryRowContext(ctx, "SELECT current_user").Scan(&want); err != nil {
 		t.Fatal(err)
 	}
-	got, err := CurrentRole(ctx, os.Getenv("KUT_DATABASE_URL"))
+	got, err := CurrentRole(ctx, s.OwnerDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
