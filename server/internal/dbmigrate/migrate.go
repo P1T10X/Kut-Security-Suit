@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"regexp"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
@@ -31,6 +33,19 @@ const DefaultLockTimeout = "30s"
 // a whole number with an optional ms, s or min unit (a bare number is milliseconds, 0 disables).
 var lockTimeoutPattern = regexp.MustCompile(`^[0-9]+(ms|s|min)?$`)
 
+// noticeOut receives the server warnings raised while migrations run. Operators read it on the
+// terminal of kutctl and in the log of a server that migrates on start.
+var noticeOut io.Writer = os.Stderr
+
+// warnOnly is the connection notice handler: it passes WARNING and more severe notices to
+// noticeOut and drops NOTICE, INFO and debug messages. It never sees a connection string.
+func warnOnly(_ *pgconn.PgConn, n *pgconn.Notice) {
+	switch n.Severity {
+	case "WARNING", "ERROR", "FATAL", "PANIC":
+		fmt.Fprintf(noticeOut, "migrate: database %s: %s\n", strings.ToLower(n.Severity), n.Message)
+	}
+}
+
 // connConfig parses dsn and sets lock_timeout as a connection runtime parameter, so DDL in the
 // shipped migrations (which cannot be edited) fails instead of queueing behind long-running
 // transactions. KUT_MIGRATE_LOCK_TIMEOUT overrides the default; a lock_timeout already present in
@@ -41,6 +56,7 @@ func connConfig(dsn string, getenv func(string) string) (*pgx.ConnConfig, error)
 		// The parser error quotes the connection string, so it is dropped to keep credentials out of logs.
 		return nil, errors.New("dbmigrate: database URL is not a valid connection string")
 	}
+	cfg.OnNotice = warnOnly
 	if cfg.RuntimeParams == nil {
 		cfg.RuntimeParams = map[string]string{}
 	}

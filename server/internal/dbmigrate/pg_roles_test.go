@@ -5,6 +5,7 @@ package dbmigrate
 // SUPERUSER, BYPASSRLS or REPLICATION needs a superuser connection (dbtest.SuperDSN).
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -15,7 +16,6 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/stdlib"
 
 	"kut.corp/suite/db/postgres"
 	"kut.corp/suite/server/internal/dbtest"
@@ -43,7 +43,7 @@ func superOn(t *testing.T, database string) *sql.DB {
 }
 
 // tempRole creates a uniquely named role with the given attributes and memberships, and drops it
-// when the test ends.
+// when the test ends. It takes the t of the (sub)test that uses it, so a failure ends only that test.
 func tempRole(t *testing.T, ctx context.Context, super *sql.DB, attrs string, parents ...string) string {
 	t.Helper()
 	b := make([]byte, 5)
@@ -51,7 +51,10 @@ func tempRole(t *testing.T, ctx context.Context, super *sql.DB, attrs string, pa
 		t.Fatal(err)
 	}
 	name := "kut_t_" + hex.EncodeToString(b)
-	if _, err := super.ExecContext(ctx, `CREATE ROLE `+name+` NOLOGIN `+attrs); err != nil {
+	if !strings.Contains(attrs, "LOGIN") {
+		attrs = "NOLOGIN " + attrs
+	}
+	if _, err := super.ExecContext(ctx, `CREATE ROLE `+name+` `+attrs); err != nil {
 		t.Fatalf("create role %s: %v", name, err)
 	}
 	t.Cleanup(func() { super.ExecContext(context.Background(), `DROP ROLE IF EXISTS `+name) }) //nolint:errcheck // best effort
@@ -72,56 +75,101 @@ func roleExists(t *testing.T, ctx context.Context, db *sql.DB, name string) bool
 	return ok
 }
 
+func serverVersionNum(t *testing.T, ctx context.Context, db *sql.DB) int {
+	t.Helper()
+	var num int
+	if err := db.QueryRowContext(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&num); err != nil {
+		t.Fatal(err)
+	}
+	return num
+}
+
+// ownTable makes owner the owner of a new table in the scratch database behind super and drops
+// what the role owns when the test ends, before the role itself is dropped.
+func ownTable(t *testing.T, ctx context.Context, super *sql.DB, owner string) {
+	t.Helper()
+	table := "own_" + owner
+	dbtest.OwnerExec(t, super, `CREATE TABLE `+table+` (x int)`)
+	dbtest.OwnerExec(t, super, `ALTER TABLE `+table+` OWNER TO `+owner)
+	t.Cleanup(func() { super.ExecContext(context.Background(), `DROP OWNED BY `+owner) }) //nolint:errcheck // best effort
+}
+
+type guardCase struct {
+	name string
+	role func(t *testing.T) string
+	want string // empty: accepted; otherwise a substring of the error
+}
+
 func TestPGRoleGuard(t *testing.T) {
-	db, ctx := scratchDB(t)
+	db, ctx, s := newScratch(t)
 	if _, err := Up(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	super := openDSN(t, dbtest.SuperDSN(t))
-
-	bypassRole := tempRole(t, ctx, super, "BYPASSRLS")
-	adminMember := tempRole(t, ctx, super, "", "kut_admin")
-	cases := []struct {
-		name string
-		role func() string
-		want string // empty: accepted; otherwise a substring of the error
-	}{
-		{"clean role", func() string { return tempRole(t, ctx, super, "") }, ""},
-		{"clean role with a login", func() string { return tempRole(t, ctx, super, "LOGIN") }, ""},
-		{"member of an unprivileged role", func() string {
-			return tempRole(t, ctx, super, "", tempRole(t, ctx, super, ""))
-		}, ""},
-		{"superuser", func() string { return tempRole(t, ctx, super, "SUPERUSER") }, "must be NOSUPERUSER"},
-		{"bypassrls", func() string { return tempRole(t, ctx, super, "BYPASSRLS") }, "must be NOSUPERUSER"},
-		{"createrole", func() string { return tempRole(t, ctx, super, "CREATEROLE") }, "must be NOSUPERUSER"},
-		{"createdb", func() string { return tempRole(t, ctx, super, "CREATEDB") }, "must be NOSUPERUSER"},
-		{"replication", func() string { return tempRole(t, ctx, super, "REPLICATION") }, "must be NOSUPERUSER"},
-		{"member of kut_admin", func() string { return tempRole(t, ctx, super, "", "kut_admin") }, "kut_admin"},
-		{"member of kut_admin without inheritance", func() string { return tempRole(t, ctx, super, "NOINHERIT", "kut_admin") }, "kut_admin"},
-		{"member of kut_platform", func() string { return tempRole(t, ctx, super, "", "kut_platform") }, "kut_platform"},
-		{"indirect member of kut_admin", func() string { return tempRole(t, ctx, super, "", adminMember) }, "kut_admin"},
-		{"member of a bypassrls role", func() string { return tempRole(t, ctx, super, "", bypassRole) }, bypassRole},
-		{"member of a role that creates roles", func() string {
-			return tempRole(t, ctx, super, "", tempRole(t, ctx, super, "CREATEROLE"))
-		}, "must not be a member"},
-		{"missing role", func() string { return "kut_t_missing_role" }, "does not exist"},
+	scratchSuper := superOn(t, s.Name)
+	num := serverVersionNum(t, ctx, db)
+	mk := func(t *testing.T, attrs string, parents ...string) string {
+		return tempRole(t, ctx, super, attrs, parents...)
 	}
-	for _, predefined := range []string{"pg_read_all_data", "pg_write_all_data", "pg_execute_server_program", "pg_read_server_files", "pg_write_server_files", "pg_monitor"} {
+
+	bypassRole := mk(t, "BYPASSRLS")
+	adminMember := mk(t, "", "kut_admin")
+	grantOptions := func(options string) func(t *testing.T) string {
+		return func(t *testing.T) string {
+			if num < 160000 {
+				t.Skip("GRANT options need PostgreSQL 16")
+			}
+			role := mk(t, "")
+			dbtest.OwnerExec(t, super, `GRANT kut_admin TO `+role+` WITH `+options)
+			return role
+		}
+	}
+	cases := []guardCase{
+		{"clean role", func(t *testing.T) string { return mk(t, "") }, ""},
+		{"clean role with a login", func(t *testing.T) string { return mk(t, "LOGIN") }, ""},
+		{"member of an unprivileged role", func(t *testing.T) string { return mk(t, "", mk(t, "")) }, ""},
+		{"superuser", func(t *testing.T) string { return mk(t, "SUPERUSER") }, "must be NOSUPERUSER"},
+		{"bypassrls", func(t *testing.T) string { return mk(t, "BYPASSRLS") }, "must be NOSUPERUSER"},
+		{"createrole", func(t *testing.T) string { return mk(t, "CREATEROLE") }, "must be NOSUPERUSER"},
+		{"createdb", func(t *testing.T) string { return mk(t, "CREATEDB") }, "must be NOSUPERUSER"},
+		{"replication", func(t *testing.T) string { return mk(t, "REPLICATION") }, "must be NOSUPERUSER"},
+		{"member of kut_admin", func(t *testing.T) string { return mk(t, "", "kut_admin") }, "REVOKE kut_admin FROM"},
+		{"member of kut_admin without inheritance", func(t *testing.T) string { return mk(t, "NOINHERIT", "kut_admin") }, "kut_admin"},
+		{"member of kut_admin with INHERIT FALSE", grantOptions("INHERIT FALSE"), "kut_admin"},
+		{"member of kut_admin with SET FALSE", grantOptions("SET FALSE"), "kut_admin"},
+		{"member of kut_admin with INHERIT FALSE and SET FALSE", grantOptions("INHERIT FALSE, SET FALSE"), "kut_admin"},
+		{"member of kut_platform", func(t *testing.T) string { return mk(t, "", "kut_platform") }, "kut_platform"},
+		{"indirect member of kut_admin", func(t *testing.T) string { return mk(t, "", adminMember) }, "kut_admin"},
+		{"member of a bypassrls role", func(t *testing.T) string { return mk(t, "", bypassRole) }, bypassRole},
+		{"member of a role that creates roles", func(t *testing.T) string { return mk(t, "", mk(t, "CREATEROLE")) }, "must not be a member"},
+		{"owner of a table", func(t *testing.T) string {
+			role := mk(t, "")
+			ownTable(t, ctx, scratchSuper, role)
+			return role
+		}, "owns objects"},
+		{"member of a role that owns a table", func(t *testing.T) string {
+			owner := mk(t, "")
+			ownTable(t, ctx, scratchSuper, owner)
+			return mk(t, "", owner)
+		}, "owns objects"},
+		{"missing role", func(t *testing.T) string { return "kut_t_missing_role" }, "does not exist"},
+	}
+	// Every predefined role is refused by its pg_ prefix, including ones a version lacks (skipped).
+	for _, predefined := range strings.Fields(`pg_read_all_data pg_write_all_data pg_execute_server_program
+		pg_read_server_files pg_write_server_files pg_read_all_stats pg_monitor pg_signal_backend
+		pg_read_all_settings pg_stat_scan_tables pg_checkpoint pg_create_subscription
+		pg_use_reserved_connections pg_maintain`) {
 		predefined := predefined
-		cases = append(cases, struct {
-			name string
-			role func() string
-			want string
-		}{"member of " + predefined, func() string {
+		cases = append(cases, guardCase{"member of " + predefined, func(t *testing.T) string {
 			if !roleExists(t, ctx, db, predefined) {
 				t.Skipf("%s does not exist on this server", predefined)
 			}
-			return tempRole(t, ctx, super, "", predefined)
+			return mk(t, "", predefined)
 		}, predefined})
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			role := c.role()
+			role := c.role(t)
 			_, err := db.ExecContext(ctx, `SELECT public.kut_assert_app_role($1)`, role)
 			switch {
 			case c.want == "" && err != nil:
@@ -193,22 +241,43 @@ func TestPGAppRoleCannotCreateInPublic(t *testing.T) {
 	ownerCanCreate(t, ctx, db)
 }
 
-// noticeLog collects the notices and warnings a connection receives.
-type noticeLog struct {
-	mu   sync.Mutex
-	msgs []string
+// syncBuffer is a writer the connection goroutines and the test can share.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
 }
 
-func (l *noticeLog) add(_ *pgconn.PgConn, n *pgconn.Notice) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.msgs = append(l.msgs, n.Severity+": "+n.Message)
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
 }
 
-func (l *noticeLog) joined() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return strings.Join(l.msgs, "\n")
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureWarnings redirects the server warnings printed by connections opened with Open.
+func captureWarnings(t *testing.T) *syncBuffer {
+	t.Helper()
+	buf := &syncBuffer{}
+	prev := noticeOut
+	noticeOut = buf
+	t.Cleanup(func() { noticeOut = prev })
+	return buf
+}
+
+// Only warnings reach the operator; routine notices stay quiet.
+func TestWarnOnlyPassesWarningsOnly(t *testing.T) {
+	buf := captureWarnings(t)
+	warnOnly(nil, &pgconn.Notice{Severity: "NOTICE", Message: "relation already exists, skipping"})
+	warnOnly(nil, &pgconn.Notice{Severity: "WARNING", Message: "kut_app can still create objects"})
+	got := buf.String()
+	if strings.Contains(got, "skipping") || !strings.Contains(got, "warning: kut_app can still create objects") {
+		t.Fatalf("unexpected output %q", got)
+	}
 }
 
 // When the schema belongs to someone else the migration cannot revoke CREATE. It must not fail
@@ -221,21 +290,15 @@ func TestPGSchemaCreateWarnsWhenNotSchemaOwner(t *testing.T) {
 	dbtest.OwnerExec(t, super, `ALTER SCHEMA public OWNER TO CURRENT_USER`)
 	dbtest.OwnerExec(t, super, `GRANT CREATE ON SCHEMA public TO PUBLIC`)
 
-	cfg, err := connConfig(s.OwnerDSN, func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	log := &noticeLog{}
-	cfg.OnNotice = log.add
-	owner := stdlib.OpenDB(*cfg)
-	t.Cleanup(func() { owner.Close() })
+	warnings := captureWarnings(t)
+	owner := openDSN(t, s.OwnerDSN)
 
 	if _, err := Up(ctx, owner); err != nil {
 		t.Fatalf("up must not fail for a schema the migration role does not own: %v", err)
 	}
-	for _, want := range []string{"WARNING", "REVOKE CREATE ON SCHEMA public FROM PUBLIC", "GRANT CREATE ON SCHEMA public TO kut_owner"} {
-		if !strings.Contains(log.joined(), want) {
-			t.Errorf("notices do not contain %q:\n%s", want, log.joined())
+	for _, want := range []string{"warning", "REVOKE CREATE ON SCHEMA public FROM PUBLIC", "GRANT CREATE ON SCHEMA public TO kut_owner"} {
+		if !strings.Contains(warnings.String(), want) {
+			t.Errorf("notices do not contain %q:\n%s", want, warnings.String())
 		}
 	}
 	app := openDSN(t, s.AppDSN)
@@ -429,5 +492,69 @@ SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 	tx.Rollback() //nolint:errcheck
 	if !roleExists(t, ctx, db, "kut_app") {
 		t.Fatal("kut_app disappeared")
+	}
+}
+
+// A kut_app that is a member of kut_admin stops the role migration, and the failed migration
+// leaves nothing behind. The membership is cluster-wide, so it is removed again even when the
+// test fails.
+func TestPGMigrationRefusesPrivilegedAppRole(t *testing.T) {
+	db, ctx, _ := newScratch(t)
+	super := openDSN(t, dbtest.SuperDSN(t))
+	p, err := newProvider(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.UpTo(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { super.ExecContext(context.Background(), `REVOKE kut_admin FROM kut_app`) }) //nolint:errcheck // restores the cluster
+	dbtest.OwnerExec(t, super, `GRANT kut_admin TO kut_app`)
+
+	_, err = Up(ctx, db)
+	if err == nil || !strings.Contains(err.Error(), "REVOKE kut_admin FROM kut_app") {
+		t.Fatalf("up must fail and name the fix, got %v", err)
+	}
+	var version int
+	var guard, platformReads, appReadsTokens bool
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(max(version_id), 0) FROM goose_db_version WHERE is_applied`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `
+SELECT to_regprocedure('public.kut_assert_app_role(text)') IS NOT NULL,
+       CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'kut_platform')
+            THEN has_table_privilege('kut_platform', 'devices', 'SELECT') ELSE false END,
+       has_table_privilege('kut_app', 'tokens', 'SELECT')`).Scan(&guard, &platformReads, &appReadsTokens); err != nil {
+		t.Fatal(err)
+	}
+	if version != 2 || guard || platformReads || !appReadsTokens {
+		t.Fatalf("a failed migration left state: version=%d guard=%v kut_platform reads devices=%v kut_app reads tokens=%v",
+			version, guard, platformReads, appReadsTokens)
+	}
+}
+
+// A superuser applies the role migration while PUBLIC supplied CREATE on the schema to a
+// non-superuser table owner. The owner keeps CREATE, so its next migration still runs.
+func TestPGSchemaCreateKeptForTableOwnerAfterSuperuserRun(t *testing.T) {
+	dbtest.AppDSN(t)
+	owner, ctx, s := newScratch(t)
+	super := superOn(t, s.Name)
+	dbtest.OwnerExec(t, super, `ALTER SCHEMA public OWNER TO CURRENT_USER`)
+	dbtest.OwnerExec(t, super, `GRANT CREATE ON SCHEMA public TO PUBLIC`)
+
+	p, err := newProvider(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.UpTo(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Up(ctx, super); err != nil {
+		t.Fatalf("up as superuser: %v", err)
+	}
+	ownerCanCreate(t, ctx, owner)
+	app := openDSN(t, s.AppDSN)
+	if table, fn := appCanCreate(t, ctx, app, "d"); table || fn {
+		t.Fatalf("kut_app created objects: table=%v function=%v", table, fn)
 	}
 }

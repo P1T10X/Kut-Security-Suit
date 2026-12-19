@@ -90,23 +90,43 @@ GRANT CONNECT ON DATABASE kut TO kut_app;
 - `TRUNCATE`, `REFERENCES`, `TRIGGER`, DDL ve başka hiçbir yetki yoktur. Sonradan eklenen
   tablolara `kut_app` yetkisini o tabloyu ekleyen migrasyon açıkça verir.
 
-`00003_role_hardening.sql` şunları ekler: `kut_assert_app_role(rol)` koruması (rol süper kullanıcı, `BYPASSRLS`,
-`CREATEROLE`, `CREATEDB`, `REPLICATION` ise ya da doğrudan/dolaylı olarak `kut_admin`, `kut_platform`, bu
-özelliklerden birine sahip bir rol ya da `pg_read_all_data` gibi tüm veriyi okuyan/yazan ön tanımlı rollerin
-üyesiyse hata verir; migrasyon `kut_app` için çalıştırır), `kut_platform` rolü ve yetkileri, `kut_app`
-için `tokens`, `msp_customers`, `discovered_hosts` yetkilerinin kaldırılması ile `ota_releases` üzerinde yalnız
-`SELECT`, ve `public` şemasında `CREATE` yetkisinin `PUBLIC` ile `kut_app`ten alınması.
+`00003_role_hardening.sql` şunları ekler: `kut_assert_app_role(rol)` koruması, `kut_platform` rolü ve
+yetkileri, `kut_app` için `tokens`, `msp_customers`, `discovered_hosts` yetkilerinin kaldırılması ile
+`ota_releases` üzerinde yalnız `SELECT`, ve `public` şemasında `CREATE` yetkisinin `PUBLIC` ile
+`kut_app`ten alınması. Koruma, `kut_app` şunlardan biriyse migrasyonu durdurur ve düzeltici ifadeyi
+yazar: süper kullanıcı, `BYPASSRLS`, `CREATEROLE`, `CREATEDB` ya da `REPLICATION`; doğrudan ya da
+dolaylı olarak `kut_admin`, `kut_platform`, bu özelliklerden birine sahip bir rol ya da `pg_` ile
+başlayan bir rolün üyesi; ya da nesne sahibi bir rolün (örn. migrasyon rolü) kendisi veya üyesi.
+Çözüm: `REVOKE <rol> FROM kut_app` ya da
+`ALTER ROLE kut_app NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`.
 
-Migrasyondan önce operatör şunları yapmalıdır:
+Güvenli üretim sırası (süper kullanıcı bir kez çalıştırır; sonra migrasyon rolünde CREATEROLE ve
+ADMIN OPTION gerekmez):
 
-- Migrasyon rolü `CREATEROLE` sahibi olmalı ya da `kut_platform`, `kut_admin` üyesi olarak önceden oluşturulmalıdır.
-  PostgreSQL 16 ve sonrasında ayrıca `kut_admin` üzerinde ADMIN OPTION gerekir:
-  `GRANT kut_admin TO <migrasyon-rolü> WITH ADMIN OPTION;`. Hak yoksa migrasyon, çalıştırılacak ifadeyi
-  söyleyen bir hata ile durur.
-- PostgreSQL 15 öncesinde `public` şemasının sahibi kurulumu yapan süper kullanıcıdır; yalnız sahibi
-  `PUBLIC`ten `CREATE` alabilir. Migrasyon bu durumda başarısız olmaz, uyarı verir; şemanın sahibi olarak
-  `REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT CREATE ON SCHEMA public TO <migrasyon-rolü>;`
-  çalıştırın (ikinci ifade migrasyon rolünün DDL yetkisini korur).
+```sql
+CREATE ROLE kut_admin NOLOGIN;
+CREATE ROLE kut_platform NOLOGIN;
+GRANT kut_admin TO kut_platform;
+CREATE ROLE kut_app NOLOGIN;
+CREATE ROLE kut_owner LOGIN PASSWORD '<operatör-parolası>' NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;
+GRANT kut_admin TO kut_owner;
+ALTER DATABASE kut OWNER TO kut_owner;
+-- PostgreSQL 14 ve 14 veya öncesinden yükseltilmiş kümelerde, kut veritabanına bağlıyken:
+ALTER SCHEMA public OWNER TO kut_owner;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+Bunun yerine migrasyon rolüne `CREATEROLE` verilirse (PostgreSQL 16 ve sonrasında ayrıca
+`GRANT kut_admin TO <migrasyon-rolü> WITH ADMIN OPTION`), migrasyon `kut_platform` rolünü kendisi
+oluşturur. PostgreSQL 16 öncesinde `CREATEROLE` süper kullanıcıya yakındır (`pg_*` rollerini kendine
+verebilir); üretimde verilmemelidir. Hak yoksa migrasyon, çalıştırılacak ifadeyi söyleyen bir hata ile durur.
+
+PostgreSQL 15 öncesinde `public` şemasının sahibi kurulumu yapan süper kullanıcıdır; yalnız sahibi
+`PUBLIC`ten `CREATE` alabilir. Şema sahibi migrasyon rolü değilse migrasyon başarısız olmaz, uyarı verir
+(kutctl ve migrate-on-start uyarıyı stderr'e yazar); şemanın sahibi olarak
+`REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT CREATE ON SCHEMA public TO <migrasyon-rolü>;`
+çalıştırın. PostgreSQL 14 Kasım 2026'da desteğini yitirdi (postgresql.org/support/versioning); 16 veya
+daha yenisi önerilir. 14, yukarıdaki şema sahibi adımıyla çalışmaya devam eder.
 
 Rol migrasyonlarını üretimde geri almayın: roller ve üyelikler küme geneline aittir, diğer veritabanları
 bunlara dayanabilir. `00003` `Down`u yalnız bu veritabanındaki yetkileri geri verir; rolleri silmez.
@@ -236,23 +256,43 @@ GRANT CONNECT ON DATABASE kut TO kut_app;
 - No `TRUNCATE`, `REFERENCES`, `TRIGGER`, DDL or anything else. A table added later gets
   `kut_app` access only if the migration that adds it grants it explicitly.
 
-`00003_role_hardening.sql` adds the `kut_assert_app_role(role)` guard (it raises when the role is a
-superuser or has `BYPASSRLS`, `CREATEROLE`, `CREATEDB` or `REPLICATION`, or is a member, directly or
-indirectly, of `kut_admin`, `kut_platform`, a role with one of those attributes, or a predefined role
-such as `pg_read_all_data`; the migration runs it for `kut_app`), the `kut_platform` role and its
+`00003_role_hardening.sql` adds the `kut_assert_app_role(role)` guard, the `kut_platform` role and its
 privileges, removes `kut_app` access to `tokens`, `msp_customers` and `discovered_hosts`, leaves it
 `SELECT` only on `ota_releases`, and revokes `CREATE` on schema `public` from `PUBLIC` and `kut_app`.
+The guard stops the migration, and prints the statement that fixes it, when `kut_app` is a superuser or has
+`BYPASSRLS`, `CREATEROLE`, `CREATEDB` or `REPLICATION`; is a member, directly or indirectly, of
+`kut_admin`, `kut_platform`, a role with one of those attributes or any role named `pg_*`; or is, or is a
+member of, a role that owns objects (for example the migration role). Fix it with
+`REVOKE <role> FROM kut_app` or
+`ALTER ROLE kut_app NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`.
 
-Before this migration the operator needs to:
+Safe production sequence. A superuser runs this once; the migration role then needs neither CREATEROLE
+nor ADMIN OPTION:
 
-- Give the migration role `CREATEROLE`, or create `kut_platform` beforehand as a member of `kut_admin`.
-  On PostgreSQL 16 and later the migration role also needs ADMIN OPTION on `kut_admin`:
-  `GRANT kut_admin TO <migration-role> WITH ADMIN OPTION;`. Without the right the migration stops with
-  an error that names the statement to run.
-- Before PostgreSQL 15 the schema `public` belongs to the superuser that set up the server, and only its
-  owner can take `CREATE` from `PUBLIC`. The migration then does not fail but warns; as the schema owner
-  run `REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT CREATE ON SCHEMA public TO <migration-role>;`
-  (the second statement keeps the migration role able to run DDL).
+```sql
+CREATE ROLE kut_admin NOLOGIN;
+CREATE ROLE kut_platform NOLOGIN;
+GRANT kut_admin TO kut_platform;
+CREATE ROLE kut_app NOLOGIN;
+CREATE ROLE kut_owner LOGIN PASSWORD '<operator-password>' NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;
+GRANT kut_admin TO kut_owner;
+ALTER DATABASE kut OWNER TO kut_owner;
+-- PostgreSQL 14, and clusters upgraded from 14 or earlier, connected to the kut database:
+ALTER SCHEMA public OWNER TO kut_owner;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+Alternatively give the migration role `CREATEROLE` (and, on PostgreSQL 16 and later,
+`GRANT kut_admin TO <migration-role> WITH ADMIN OPTION`) and the migration creates `kut_platform` itself.
+Before PostgreSQL 16, `CREATEROLE` is close to superuser (it can hand itself any `pg_*` role) and should
+not be given in production. Without the right the migration stops with an error naming the statement to run.
+
+Before PostgreSQL 15 the schema `public` belongs to the superuser that set up the server, and only its
+owner can take `CREATE` from `PUBLIC`. When the migration role does not own the schema the migration does
+not fail but warns (kutctl and migrate-on-start print the warning to stderr); as the schema owner run
+`REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT CREATE ON SCHEMA public TO <migration-role>;`.
+PostgreSQL 14 reached end of life in November 2026 (postgresql.org/support/versioning); use 16 or newer.
+14 keeps working with the schema-owner step above.
 
 Do not roll role migrations back in production: roles and memberships are cluster-wide and other
 databases may depend on them. The `Down` of `00003` only restores this database's privileges and

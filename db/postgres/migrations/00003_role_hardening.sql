@@ -6,16 +6,20 @@
 --   kut_app                    loses the platform-only tables and the write side of ota_releases.
 --   schema public              CREATE is taken away from PUBLIC and kut_app.
 --
--- What the migration role needs: CREATEROLE (or a pre-created kut_platform that is already a
--- member of kut_admin) and, on PostgreSQL 16 and later, ADMIN OPTION on kut_admin:
---   GRANT kut_admin TO <migration role> WITH ADMIN OPTION;
--- Before PostgreSQL 15 the schema public belongs to the bootstrap superuser, and only its owner
--- can revoke CREATE from PUBLIC; the migration then warns and prints the statements to run.
+-- The migration role needs no CREATEROLE and no ADMIN OPTION when the operator created kut_admin,
+-- kut_platform (as a member of kut_admin) and kut_app beforehand (see db/README.md). Otherwise it
+-- needs CREATEROLE and, on PostgreSQL 16 and later, ADMIN OPTION on kut_admin. Before PostgreSQL 15
+-- the schema public belongs to the bootstrap superuser, and only its owner can revoke CREATE from
+-- PUBLIC; the migration then warns and prints the statements to run.
 
--- Guard for an application role. Raises when the role has a dangerous attribute, or is a member,
--- directly or through other roles, of kut_admin, kut_platform, any role with such an attribute,
--- or a predefined role that reads or writes all data or reaches the server host. Predefined roles
--- are matched by name, so the function works on versions where a role does not exist.
+-- Guard for an application role. Raises, with the statement that fixes it, when the role
+--   * has SUPERUSER, BYPASSRLS, CREATEROLE, CREATEDB or REPLICATION;
+--   * is a member, directly or through other roles, of kut_admin, kut_platform, a role with one of
+--     those attributes, or any role whose name starts with pg_ (predefined roles that read or write
+--     all data, run programs or touch server files, including ones added by newer versions);
+--   * is, or is a member of, a role that owns an object of this database or a shared object. An
+--     owner can switch off row-level security and the append-only triggers on its tables.
+-- Membership counts whatever its INHERIT and SET options are.
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION public.kut_assert_app_role(role_name text) RETURNS void
 LANGUAGE plpgsql
@@ -30,19 +34,31 @@ BEGIN
         RAISE EXCEPTION 'role % does not exist', role_name;
     END IF;
     IF r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication THEN
-        RAISE EXCEPTION 'role % must be NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION', role_name;
+        RAISE EXCEPTION 'role % must be NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; fix: ALTER ROLE % NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION',
+            role_name, quote_ident(role_name);
     END IF;
-    SELECT string_agg(g.rolname, ', ' ORDER BY g.rolname) INTO offender
+
+    SELECT string_agg(format('REVOKE %I FROM %I', g.rolname, role_name), '; ' ORDER BY g.rolname) INTO offender
       FROM pg_roles g
      WHERE g.oid <> r.oid
        AND pg_has_role(r.oid, g.oid, 'MEMBER')
        AND (g.rolsuper OR g.rolbypassrls OR g.rolcreaterole OR g.rolcreatedb OR g.rolreplication
             OR g.rolname IN ('kut_admin', 'kut_platform')
-            OR g.rolname IN ('pg_read_all_data', 'pg_write_all_data', 'pg_execute_server_program',
-                             'pg_read_server_files', 'pg_write_server_files', 'pg_read_all_stats',
-                             'pg_monitor'));
+            OR left(g.rolname, 3) = 'pg_');
     IF offender IS NOT NULL THEN
-        RAISE EXCEPTION 'role % must not be a member of: %', role_name, offender;
+        RAISE EXCEPTION 'role % must not be a member of a privileged role; fix: %', role_name, offender;
+    END IF;
+
+    SELECT string_agg(DISTINCT g.rolname, ', ') INTO offender
+      FROM pg_shdepend d
+      JOIN pg_roles g ON g.oid = d.refobjid
+     WHERE d.refclassid = 'pg_authid'::regclass
+       AND d.deptype = 'o'
+       AND d.dbid IN (0, (SELECT oid FROM pg_database WHERE datname = current_database()))
+       AND pg_has_role(r.oid, g.oid, 'MEMBER');
+    IF offender IS NOT NULL THEN
+        RAISE EXCEPTION 'role % is, or is a member of, a role that owns objects (%); fix: remove the membership (REVOKE <owner> FROM %) and do not let % own objects',
+            role_name, offender, quote_ident(role_name), role_name;
     END IF;
 END
 $fn$;
@@ -50,12 +66,14 @@ $fn$;
 
 REVOKE ALL ON FUNCTION public.kut_assert_app_role(text) FROM PUBLIC;
 
--- Platform role. Created only when missing; an existing one is kept but must be unprivileged.
+-- Platform role. Created only when missing; an existing one is kept but must be unprivileged. The
+-- bypass policies need the privileges of kut_admin, so the membership must be inherited.
 -- +goose StatementBegin
 DO $$
 DECLARE
     r        pg_roles%ROWTYPE;
     migrator name := current_user;
+    v16      boolean := current_setting('server_version_num')::int >= 160000;
 BEGIN
     SELECT * INTO r FROM pg_roles WHERE rolname = 'kut_platform';
     IF NOT FOUND THEN
@@ -66,15 +84,26 @@ BEGIN
                 USING ERRCODE = 'insufficient_privilege';
         END;
     ELSIF r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication THEN
-        RAISE EXCEPTION 'role kut_platform must be NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION';
+        RAISE EXCEPTION 'role kut_platform must be NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION; fix: ALTER ROLE kut_platform NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION';
     END IF;
     IF NOT pg_has_role('kut_platform', 'kut_admin', 'MEMBER') THEN
         BEGIN
-            GRANT kut_admin TO kut_platform;
+            IF v16 THEN
+                EXECUTE 'GRANT kut_admin TO kut_platform WITH INHERIT TRUE';
+            ELSE
+                GRANT kut_admin TO kut_platform;
+            END IF;
         EXCEPTION WHEN insufficient_privilege THEN
-            RAISE EXCEPTION 'role % may not grant kut_admin; as a superuser run: GRANT kut_admin TO % WITH ADMIN OPTION; (or GRANT kut_admin TO kut_platform;)', migrator, migrator
+            RAISE EXCEPTION 'role % may not grant kut_admin; as a superuser run: GRANT kut_admin TO kut_platform;', migrator
                 USING ERRCODE = 'insufficient_privilege';
         END;
+    END IF;
+    IF NOT pg_has_role('kut_platform', 'kut_admin', 'USAGE') THEN
+        IF v16 THEN
+            RAISE EXCEPTION 'kut_platform is a member of kut_admin without inheriting its privileges, so the bypass policies show it no rows; as a superuser run: GRANT kut_admin TO kut_platform WITH INHERIT TRUE;';
+        ELSE
+            RAISE EXCEPTION 'kut_platform does not inherit the privileges of kut_admin, so the bypass policies show it no rows; as a superuser run: ALTER ROLE kut_platform INHERIT;';
+        END IF;
     END IF;
 END
 $$;
@@ -91,26 +120,35 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     incidents, saved_searches
     TO kut_platform;
 GRANT SELECT, INSERT ON audit_log, evidence_custody TO kut_platform;
-GRANT USAGE ON SCHEMA public TO kut_platform;
 
 -- Platform-only tables leave the application role; ota_releases becomes read-only for it.
 REVOKE ALL ON tokens, msp_customers, discovered_hosts FROM kut_app;
 REVOKE INSERT, UPDATE, DELETE ON ota_releases FROM kut_app;
 
--- Object creation in the schema public. The migration role keeps CREATE explicitly so later
--- migrations still run once PUBLIC loses it. Only the schema owner (or a member of the owning
--- role) can change the privileges; for anyone else REVOKE is a silent warning, so the result is
--- verified rather than assumed.
+-- Object creation in the schema public. Only the schema owner (or a member of the owning role) can
+-- change its privileges; for anyone else REVOKE is a silent warning, so the result is verified
+-- rather than assumed. When PUBLIC loses CREATE, the migration role and the owner of the
+-- application tables keep it explicitly, so later migrations still run: a superuser applying this
+-- migration would otherwise leave a non-superuser table owner that had CREATE only through PUBLIC
+-- unable to run its next migration.
 -- +goose StatementBegin
 DO $$
 DECLARE
     migrator name := current_user;
     can_alter boolean;
+    grantee   name;
 BEGIN
     SELECT pg_has_role(current_user, n.nspowner, 'USAGE') INTO can_alter
       FROM pg_namespace n WHERE n.nspname = 'public';
     IF can_alter THEN
-        EXECUTE format('GRANT CREATE ON SCHEMA public TO %I', migrator);
+        FOR grantee IN
+            SELECT DISTINCT x FROM (VALUES (current_user::name),
+                   ((SELECT pg_get_userbyid(c.relowner) FROM pg_class c WHERE c.oid = to_regclass('public.devices'))::name)) v(x)
+             WHERE x IS NOT NULL
+        LOOP
+            EXECUTE format('GRANT CREATE ON SCHEMA public TO %I', grantee);
+        END LOOP;
+        GRANT USAGE ON SCHEMA public TO kut_platform;
         REVOKE CREATE ON SCHEMA public FROM PUBLIC;
         REVOKE CREATE ON SCHEMA public FROM kut_app;
     END IF;
@@ -136,23 +174,31 @@ REVOKE ALL ON
     scim_users, cases, verify_checks, tokens, msp_customers, admins, pending_wipes,
     incidents, saved_searches, audit_log, evidence_custody
     FROM kut_platform;
-REVOKE USAGE ON SCHEMA public FROM kut_platform;
 
 -- +goose StatementBegin
 DO $$
 DECLARE
     owner_oid oid;
+    grantee   name;
 BEGIN
-    SELECT n.nspowner INTO owner_oid FROM pg_namespace n WHERE n.nspname = public;
-    IF pg_has_role(current_user, owner_oid, USAGE) THEN
+    SELECT n.nspowner INTO owner_oid FROM pg_namespace n WHERE n.nspname = 'public';
+    IF pg_has_role(current_user, owner_oid, 'USAGE') THEN
+        REVOKE USAGE ON SCHEMA public FROM kut_platform;
         -- Before PostgreSQL 15 PUBLIC could create in the schema by default.
-        IF current_setting(server_version_num)::int < 150000 THEN
+        IF current_setting('server_version_num')::int < 150000 THEN
             GRANT CREATE ON SCHEMA public TO PUBLIC;
         END IF;
-        -- The explicit grant to the migration role is withdrawn unless that role owns the schema.
-        IF owner_oid <> (SELECT oid FROM pg_roles WHERE rolname = current_user) THEN
-            EXECUTE format('REVOKE CREATE ON SCHEMA public FROM %I', current_user);
-        END IF;
+        -- The explicit grants to the migration role and the table owner are withdrawn, except for
+        -- the role that owns the schema itself.
+        FOR grantee IN
+            SELECT DISTINCT x FROM (VALUES (current_user::name),
+                   ((SELECT pg_get_userbyid(c.relowner) FROM pg_class c WHERE c.oid = to_regclass('public.devices'))::name)) v(x)
+             WHERE x IS NOT NULL
+        LOOP
+            IF (SELECT oid FROM pg_roles WHERE rolname = grantee) <> owner_oid THEN
+                EXECUTE format('REVOKE CREATE ON SCHEMA public FROM %I', grantee);
+            END IF;
+        END LOOP;
     END IF;
 END
 $$;
