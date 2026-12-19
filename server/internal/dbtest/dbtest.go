@@ -17,12 +17,11 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
 )
 
-// Environment variables: the owner role (migrations, seeding, scratch databases), the
-// application login under test, and the platform login.
+// Environment variables: the owner role (migrations, seeding, scratch databases) and the
+// application login under test.
 const (
-	EnvOwner    = "KUT_TEST_OWNER_DATABASE_URL"
-	EnvApp      = "KUT_DATABASE_URL"
-	EnvPlatform = "KUT_TEST_PLATFORM_DATABASE_URL"
+	EnvOwner = "KUT_TEST_OWNER_DATABASE_URL"
+	EnvApp   = "KUT_DATABASE_URL"
 )
 
 func fromEnv(t testing.TB, keys ...string) string {
@@ -41,9 +40,6 @@ func OwnerDSN(t testing.TB) string { t.Helper(); return fromEnv(t, EnvOwner, Env
 
 // AppDSN returns the application login connection string, or skips the test.
 func AppDSN(t testing.TB) string { t.Helper(); return fromEnv(t, EnvApp) }
-
-// PlatformDSN returns the platform login connection string, or skips the test.
-func PlatformDSN(t testing.TB) string { t.Helper(); return fromEnv(t, EnvPlatform) }
 
 // WithDatabase returns dsn pointed at another database of the same server.
 func WithDatabase(dsn, name string) (string, error) {
@@ -102,9 +98,7 @@ func NewScratch(t testing.TB) Scratch {
 	if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+name); err != nil {
 		t.Fatalf("create scratch database: %v", err)
 	}
-	t.Cleanup(func() {
-		_, _ = admin.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`)
-	})
+	t.Cleanup(func() { dropScratch(t, admin, name) })
 
 	s := Scratch{Name: name}
 	if s.OwnerDSN, err = WithDatabase(ownerDSN, name); err != nil {
@@ -116,4 +110,18 @@ func NewScratch(t testing.TB) Scratch {
 		}
 	}
 	return s
+}
+
+// dropScratch removes a scratch database. A session of another role, such as a lingering
+// application login, cannot be terminated by the owner, so the drop is retried briefly and a
+// final failure is logged rather than hidden.
+func dropScratch(t testing.TB, admin *sql.DB, name string) {
+	var err error
+	for i := 0; i < 5; i++ {
+		if _, err = admin.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`); err == nil {
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	t.Logf("drop scratch database %s: %v", name, err)
 }

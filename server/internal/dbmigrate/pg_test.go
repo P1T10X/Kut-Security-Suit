@@ -318,6 +318,7 @@ func tenantDevices(t *testing.T, ctx context.Context, conn *sql.Conn, tenant *st
 // owner seeds a row for tenant alpha and a legacy row with an empty tenant.
 func checkAppRowVisibility(t *testing.T, ctx context.Context, owner *sql.DB, s dbtest.Scratch) {
 	t.Helper()
+	dbtest.AppDSN(t) // skips when no application login is configured
 	const insert = `INSERT INTO devices (hostname_encrypted, mac_address_encrypted, mac_address_bidx, tenant_id)
 		VALUES ($1, $1, $1, $2)`
 	dbtest.OwnerExec(t, owner, insert, []byte{1}, "alpha")
@@ -327,7 +328,7 @@ func checkAppRowVisibility(t *testing.T, ctx context.Context, owner *sql.DB, s d
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { app.Close() })
+	defer app.Close()
 	conn, err := app.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -364,6 +365,9 @@ func checkAppRowVisibility(t *testing.T, ctx context.Context, owner *sql.DB, s d
 			if reason, known := knownPolicyGaps[c.name]; known {
 				if ok {
 					t.Fatalf("the policies now meet this expectation; remove %q from knownPolicyGaps", c.name)
+				}
+				if !reflect.DeepEqual(got, []string{""}) {
+					t.Fatalf("visible tenants = %q, want only the legacy empty tenant or nothing", got)
 				}
 				t.Skipf("%s (visible tenants: %q)", reason, got)
 			}
