@@ -3,7 +3,8 @@
 --   kut_admin  NOLOGIN, target of the row-level security bypass policies
 --   kut_owner  owns the database and runs the migrations. Member of kut_admin so its seeding
 --              passes the bypass policies; CREATEDB for scratch databases; CREATEROLE so the
---              migrations can create kut_app.
+--              migrations can create kut_app and kut_platform; ADMIN OPTION on kut_admin so it can
+--              make kut_platform a member (required since PostgreSQL 16).
 --   kut_app    created by the migrations; the second run gives it a login.
 -- The passwords are throwaway values for a disposable CI database, not secrets.
 
@@ -21,5 +22,7 @@ BEGIN
 END
 $$;
 
-GRANT kut_admin TO kut_owner;
+-- PostgreSQL 16 lets a role without ADMIN OPTION on kut_admin grant no membership in it, and the
+-- role migration makes kut_platform a member. kut_owner therefore needs the option.
+GRANT kut_admin TO kut_owner WITH ADMIN OPTION;
 ALTER DATABASE kut OWNER TO kut_owner;

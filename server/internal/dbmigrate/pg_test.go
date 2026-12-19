@@ -168,10 +168,12 @@ func TestPGUpOverUnstampedInstall(t *testing.T) {
 
 var allTablePrivileges = []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"}
 
-// expectedAppGrants lists, for every base table of the public schema, the privileges kut_app
-// holds on it. A table that is not listed fails the test, so a new table has to declare its grants.
-var expectedAppGrants = func() map[string][]string {
-	readWrite := []string{"SELECT", "INSERT", "UPDATE", "DELETE"}
+// platformOnlyTables are reserved for the platform role: kut_app holds nothing on them.
+var platformOnlyTables = strings.Fields("tokens msp_customers discovered_hosts")
+
+// grantTables builds the privilege map of a role: every table gets readWrite except the
+// append-only tables, the migration bookkeeping table and the ones listed in exceptions.
+func grantTables(readWrite []string, exceptions map[string][]string) map[string][]string {
 	appendOnly := []string{"SELECT", "INSERT"}
 	m := map[string][]string{
 		"audit_log":        appendOnly,
@@ -184,8 +186,25 @@ var expectedAppGrants = func() map[string][]string {
 		pending_wipes incidents saved_searches`) {
 		m[name] = readWrite
 	}
+	for name, privs := range exceptions {
+		m[name] = privs
+	}
 	return m
+}
+
+// expectedAppGrants lists, for every base table of the public schema, the privileges kut_app
+// holds on it. A table that is not listed fails the test, so a new table has to declare its grants.
+var expectedAppGrants = func() map[string][]string {
+	exceptions := map[string][]string{"ota_releases": {"SELECT"}}
+	for _, name := range platformOnlyTables {
+		exceptions[name] = nil
+	}
+	return grantTables([]string{"SELECT", "INSERT", "UPDATE", "DELETE"}, exceptions)
 }()
+
+// expectedPlatformGrants is the same for kut_platform: read and write everywhere except the
+// append-only tables.
+var expectedPlatformGrants = grantTables([]string{"SELECT", "INSERT", "UPDATE", "DELETE"}, nil)
 
 // knownPolicyGaps lists visibility cases the current policies do not meet. A listed case still
 // runs: it is skipped while the policies fall short and fails once they meet it, so the entry goes.
@@ -208,13 +227,14 @@ func TestPGApplicationRole(t *testing.T) {
 		t.Fatalf("kut_app must be NOSUPERUSER NOBYPASSRLS: super=%v bypass=%v", super, bypass)
 	}
 
-	checkAppGrants(t, ctx, db)
+	checkRoleGrants(t, ctx, db, "kut_app", expectedAppGrants)
+	checkRoleGrants(t, ctx, db, "kut_platform", expectedPlatformGrants)
 	checkAppRowVisibility(t, ctx, db, s)
 }
 
-// checkAppGrants compares kut_app's privileges on every base table with expectedAppGrants.
-// Partitions carry no privilege for kut_app.
-func checkAppGrants(t *testing.T, ctx context.Context, db *sql.DB) {
+// checkRoleGrants compares a role's privileges on every base table with the expected map. A
+// table that is missing from the map fails. Partitions carry no privilege of their own.
+func checkRoleGrants(t *testing.T, ctx context.Context, db *sql.DB, role string, expected map[string][]string) {
 	t.Helper()
 	rows, err := db.QueryContext(ctx, `
 SELECT c.relname,
@@ -249,16 +269,16 @@ SELECT c.relname,
 		if !tb.partition {
 			seen[tb.name] = true
 			var declared bool
-			if want, declared = expectedAppGrants[tb.name]; !declared {
-				t.Errorf("table %s is not in expectedAppGrants; declare the privileges kut_app should hold on it", tb.name)
+			if want, declared = expected[tb.name]; !declared {
+				t.Errorf("table %s is not in the expected grants of %s; declare the privileges it should hold", tb.name, role)
 				continue
 			}
 		}
 		for _, priv := range allTablePrivileges {
 			var got bool
 			if err := db.QueryRowContext(ctx,
-				`SELECT has_table_privilege('kut_app', ('public.' || quote_ident($1::text))::regclass, $2::text)`,
-				tb.name, priv).Scan(&got); err != nil {
+				`SELECT has_table_privilege($1::name, ('public.' || quote_ident($2::text))::regclass, $3::text)`,
+				role, tb.name, priv).Scan(&got); err != nil {
 				t.Fatal(err)
 			}
 			expected := false
@@ -266,13 +286,13 @@ SELECT c.relname,
 				expected = expected || w == priv
 			}
 			if got != expected {
-				t.Errorf("kut_app %s on %s = %v, want %v", priv, tb.name, got, expected)
+				t.Errorf("%s %s on %s = %v, want %v", role, priv, tb.name, got, expected)
 			}
 		}
 	}
-	for name := range expectedAppGrants {
+	for name := range expected {
 		if !seen[name] {
-			t.Errorf("expectedAppGrants lists %s, which is not a table of the public schema", name)
+			t.Errorf("the expected grants of %s list %s, which is not a table of the public schema", role, name)
 		}
 	}
 }

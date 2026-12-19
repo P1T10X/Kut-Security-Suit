@@ -70,6 +70,7 @@ go run ./server/cmd/kutctl migrate status    # her migrasyonun durumunu listeler
 | sahip / migrasyon rolü | Migrasyonları çalıştıran oturum açma rolü. Tüm nesnelere sahiptir ve DDL'i (örn. `event_logs` bölüm bakımı) yalnız o yapar. Operatör oluşturur; öneri: `kut_owner`. |
 | `kut_app` | Uygulama rolü: `NOSUPERUSER NOBYPASSRLS`, DDL yok. `NOLOGIN` oluşturulur. |
 | `kut_admin` | RLS bypass politikalarının hedefi (`NOLOGIN`); baseline oluşturur, değiştirilmez. |
+| `kut_platform` | Platform genelindeki (kiracılar arası) işlemler için `NOLOGIN` rol; `kut_admin` üyesidir ve tablo yetkileri ona verilir. `kut_app` hiçbir zaman üyesi olmamalıdır. Oturum açma bilgisini operatör verir. |
 
 SQL dosyalarında parola yoktur. Oturum açma bilgisini operatör verir:
 
@@ -88,6 +89,28 @@ GRANT CONNECT ON DATABASE kut TO kut_app;
 - `SELECT, INSERT` (yalnız ekleme): `audit_log, evidence_custody`.
 - `TRUNCATE`, `REFERENCES`, `TRIGGER`, DDL ve başka hiçbir yetki yoktur. Sonradan eklenen
   tablolara `kut_app` yetkisini o tabloyu ekleyen migrasyon açıkça verir.
+
+`00003_role_hardening.sql` şunları ekler: `kut_assert_app_role(rol)` koruması (rol süper kullanıcı, `BYPASSRLS`,
+`CREATEROLE`, `CREATEDB`, `REPLICATION` ise ya da doğrudan/dolaylı olarak `kut_admin`, `kut_platform`, bu
+özelliklerden birine sahip bir rol ya da `pg_read_all_data` gibi tüm veriyi okuyan/yazan ön tanımlı rollerin
+üyesiyse hata verir; migrasyon `kut_app` için çalıştırır), `kut_platform` rolü ve yetkileri, `kut_app`
+için `tokens`, `msp_customers`, `discovered_hosts` yetkilerinin kaldırılması ile `ota_releases` üzerinde yalnız
+`SELECT`, ve `public` şemasında `CREATE` yetkisinin `PUBLIC` ile `kut_app`ten alınması.
+
+Migrasyondan önce operatör şunları yapmalıdır:
+
+- Migrasyon rolü `CREATEROLE` sahibi olmalı ya da `kut_platform`, `kut_admin` üyesi olarak önceden oluşturulmalıdır.
+  PostgreSQL 16 ve sonrasında ayrıca `kut_admin` üzerinde ADMIN OPTION gerekir:
+  `GRANT kut_admin TO <migrasyon-rolü> WITH ADMIN OPTION;`. Hak yoksa migrasyon, çalıştırılacak ifadeyi
+  söyleyen bir hata ile durur.
+- PostgreSQL 15 öncesinde `public` şemasının sahibi kurulumu yapan süper kullanıcıdır; yalnız sahibi
+  `PUBLIC`ten `CREATE` alabilir. Migrasyon bu durumda başarısız olmaz, uyarı verir; şemanın sahibi olarak
+  `REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT CREATE ON SCHEMA public TO <migrasyon-rolü>;`
+  çalıştırın (ikinci ifade migrasyon rolünün DDL yetkisini korur).
+
+Rol migrasyonlarını üretimde geri almayın: roller ve üyelikler küme geneline aittir, diğer veritabanları
+bunlara dayanabilir. `00003` `Down`u yalnız bu veritabanındaki yetkileri geri verir; rolleri silmez.
+`00002` `Down`u `DROP ROLE kut_app` çalıştırır ve başka veritabanlarında yetki varsa başarısız olur.
 
 **Uygulama henüz `kut_app` ile bağlanmaz.** Kiracı bağlamı (her işlemde
 `SET LOCAL app.tenant_id`) henüz bağlanmadı; `FORCE ROW LEVEL SECURITY` altında `kut_app`
@@ -193,6 +216,7 @@ There are two options. They are alternatives, not consecutive steps: after `up` 
 | owner / migration role | The login that runs migrations. It owns every object and is the only role that performs DDL (for example `event_logs` partition upkeep). The operator creates it; suggested name `kut_owner`. |
 | `kut_app` | The application role: `NOSUPERUSER NOBYPASSRLS`, no DDL. Created `NOLOGIN`. |
 | `kut_admin` | Target of the row-level-security bypass policies (`NOLOGIN`); created by the baseline and left unchanged. |
+| `kut_platform` | `NOLOGIN` role for cross-tenant platform operations; a member of `kut_admin`, and the holder of the table privileges. `kut_app` must never be a member. The operator attaches a login. |
 
 No SQL file contains a password. The operator supplies the login:
 
@@ -211,6 +235,29 @@ GRANT CONNECT ON DATABASE kut TO kut_app;
 - `SELECT, INSERT` only (append-only) on `audit_log, evidence_custody`.
 - No `TRUNCATE`, `REFERENCES`, `TRIGGER`, DDL or anything else. A table added later gets
   `kut_app` access only if the migration that adds it grants it explicitly.
+
+`00003_role_hardening.sql` adds the `kut_assert_app_role(role)` guard (it raises when the role is a
+superuser or has `BYPASSRLS`, `CREATEROLE`, `CREATEDB` or `REPLICATION`, or is a member, directly or
+indirectly, of `kut_admin`, `kut_platform`, a role with one of those attributes, or a predefined role
+such as `pg_read_all_data`; the migration runs it for `kut_app`), the `kut_platform` role and its
+privileges, removes `kut_app` access to `tokens`, `msp_customers` and `discovered_hosts`, leaves it
+`SELECT` only on `ota_releases`, and revokes `CREATE` on schema `public` from `PUBLIC` and `kut_app`.
+
+Before this migration the operator needs to:
+
+- Give the migration role `CREATEROLE`, or create `kut_platform` beforehand as a member of `kut_admin`.
+  On PostgreSQL 16 and later the migration role also needs ADMIN OPTION on `kut_admin`:
+  `GRANT kut_admin TO <migration-role> WITH ADMIN OPTION;`. Without the right the migration stops with
+  an error that names the statement to run.
+- Before PostgreSQL 15 the schema `public` belongs to the superuser that set up the server, and only its
+  owner can take `CREATE` from `PUBLIC`. The migration then does not fail but warns; as the schema owner
+  run `REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT CREATE ON SCHEMA public TO <migration-role>;`
+  (the second statement keeps the migration role able to run DDL).
+
+Do not roll role migrations back in production: roles and memberships are cluster-wide and other
+databases may depend on them. The `Down` of `00003` only restores this database's privileges and
+never drops a role. The `Down` of `00002` runs `DROP ROLE kut_app` and fails while other databases
+hold privileges for it.
 
 **The application does not connect as `kut_app` yet.** The tenant context (`SET LOCAL
 app.tenant_id` in every transaction) is not wired, and under `FORCE ROW LEVEL SECURITY`

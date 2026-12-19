@@ -162,6 +162,7 @@ jobs:
         env:
           KUT_DATABASE_URL: postgres://kut_app:kut@localhost:5432/kut?sslmode=disable
           KUT_TEST_OWNER_DATABASE_URL: postgres://kut_owner:kut@localhost:5432/kut?sslmode=disable
+          KUT_TEST_SUPERUSER_DATABASE_URL: postgres://kut:kut@localhost:5432/kut?sslmode=disable
         run: go test -count=1 -run PG -v ./server/internal/dbmigrate/
 
   db-app-role:
@@ -209,6 +210,7 @@ jobs:
         env:
           KUT_DATABASE_URL: postgres://kut_app:kut@localhost:5432/kut?sslmode=disable
           KUT_TEST_OWNER_DATABASE_URL: postgres://kut_owner:kut@localhost:5432/kut?sslmode=disable
+          KUT_TEST_SUPERUSER_DATABASE_URL: postgres://kut:kut@localhost:5432/kut?sslmode=disable
         run: go test -count=1 -run PG -v ./server/internal/dbmigrate/...
 
   enterprise-kafka:
