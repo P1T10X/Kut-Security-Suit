@@ -558,3 +558,13 @@ func TestPGSchemaCreateKeptForTableOwnerAfterSuperuserRun(t *testing.T) {
 		t.Fatalf("kut_app created objects: table=%v function=%v", table, fn)
 	}
 }
+
+// Severity is translated by the server, so the decision rests on the untranslated field.
+func TestWarnOnlyIgnoresTranslatedSeverity(t *testing.T) {
+	buf := captureWarnings(t)
+	warnOnly(nil, &pgconn.Notice{Severity: "HINWEIS", SeverityUnlocalized: "NOTICE", Message: "routine"})
+	warnOnly(nil, &pgconn.Notice{Severity: "WARNUNG", SeverityUnlocalized: "WARNING", Message: "translated"})
+	if got := buf.String(); got != "migrate: database warning: translated\n" {
+		t.Fatalf("unexpected output %q", got)
+	}
+}

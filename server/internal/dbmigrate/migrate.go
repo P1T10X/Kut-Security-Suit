@@ -38,11 +38,16 @@ var lockTimeoutPattern = regexp.MustCompile(`^[0-9]+(ms|s|min)?$`)
 var noticeOut io.Writer = os.Stderr
 
 // warnOnly is the connection notice handler: it passes WARNING and more severe notices to
-// noticeOut and drops NOTICE, INFO and debug messages. It never sees a connection string.
+// noticeOut and drops NOTICE, INFO and debug messages. It never sees a connection string. The
+// untranslated severity is used, because Severity follows the server's lc_messages.
 func warnOnly(_ *pgconn.PgConn, n *pgconn.Notice) {
-	switch n.Severity {
+	severity := n.SeverityUnlocalized
+	if severity == "" {
+		severity = n.Severity
+	}
+	switch severity {
 	case "WARNING", "ERROR", "FATAL", "PANIC":
-		fmt.Fprintf(noticeOut, "migrate: database %s: %s\n", strings.ToLower(n.Severity), n.Message)
+		fmt.Fprintf(noticeOut, "migrate: database %s: %s\n", strings.ToLower(severity), n.Message)
 	}
 }
 

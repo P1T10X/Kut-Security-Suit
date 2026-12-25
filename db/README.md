@@ -79,6 +79,8 @@ ALTER ROLE kut_app WITH LOGIN PASSWORD '<operatör-parolası>';
 GRANT CONNECT ON DATABASE kut TO kut_app;
 ```
 
+Uygulama rolünü sağlayıcı konsolundan değil, burada anlatıldığı gibi SQL ile oluşturun: bazı yönetilen hizmetler konsolda oluşturulan kullanıcılara yönetici rolü verir (örn. Cloud SQL'de `cloudsqlsuperuser`) ve migrasyon bu durumda bilerek durur.
+
 `00002_database_roles.sql` şu yetkileri verir:
 
 - `USAGE ON SCHEMA public`.
@@ -244,6 +246,8 @@ No SQL file contains a password. The operator supplies the login:
 ALTER ROLE kut_app WITH LOGIN PASSWORD '<operator-password>';
 GRANT CONNECT ON DATABASE kut TO kut_app;
 ```
+
+Create the application role with SQL as described here, not through a provider console: some managed services give console-created users an administrative role (for example `cloudsqlsuperuser` on Cloud SQL), and the migration then stops by design.
 
 `00002_database_roles.sql` grants:
 
