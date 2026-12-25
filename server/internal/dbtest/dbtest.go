@@ -17,11 +17,13 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
 )
 
-// Environment variables: the owner role (migrations, seeding, scratch databases) and the
-// application login under test.
+// Environment variables: the owner role (migrations, seeding, scratch databases), the
+// application login under test and, for tests that create privileged throwaway roles, a
+// superuser.
 const (
 	EnvOwner = "KUT_TEST_OWNER_DATABASE_URL"
 	EnvApp   = "KUT_DATABASE_URL"
+	EnvSuper = "KUT_TEST_SUPERUSER_DATABASE_URL"
 )
 
 func fromEnv(t testing.TB, keys ...string) string {
@@ -40,6 +42,17 @@ func OwnerDSN(t testing.TB) string { t.Helper(); return fromEnv(t, EnvOwner, Env
 
 // AppDSN returns the application login connection string, or skips the test.
 func AppDSN(t testing.TB) string { t.Helper(); return fromEnv(t, EnvApp) }
+
+// SuperDSN returns the superuser connection string. A test that needs it, for example to create
+// a role with BYPASSRLS, skips locally and fails under CI when it is missing.
+func SuperDSN(t testing.TB) string {
+	t.Helper()
+	v := strings.TrimSpace(os.Getenv(EnvSuper))
+	if v == "" {
+		RoleUnusable(t, "%s not set; this test needs a superuser connection", EnvSuper)
+	}
+	return v
+}
 
 // WithDatabase returns dsn pointed at another database of the same server.
 func WithDatabase(dsn, name string) (string, error) {

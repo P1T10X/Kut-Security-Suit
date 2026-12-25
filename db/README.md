@@ -70,6 +70,7 @@ go run ./server/cmd/kutctl migrate status    # her migrasyonun durumunu listeler
 | sahip / migrasyon rolü | Migrasyonları çalıştıran oturum açma rolü. Tüm nesnelere sahiptir ve DDL'i (örn. `event_logs` bölüm bakımı) yalnız o yapar. Operatör oluşturur; öneri: `kut_owner`. |
 | `kut_app` | Uygulama rolü: `NOSUPERUSER NOBYPASSRLS`, DDL yok. `NOLOGIN` oluşturulur. |
 | `kut_admin` | RLS bypass politikalarının hedefi (`NOLOGIN`); baseline oluşturur, değiştirilmez. |
+| `kut_platform` | Platform genelindeki (kiracılar arası) işlemler için `NOLOGIN` rol; `kut_admin` üyesidir ve tablo yetkileri ona verilir. `kut_app` hiçbir zaman üyesi olmamalıdır. Oturum açma bilgisini operatör verir. |
 
 SQL dosyalarında parola yoktur. Oturum açma bilgisini operatör verir:
 
@@ -77,6 +78,8 @@ SQL dosyalarında parola yoktur. Oturum açma bilgisini operatör verir:
 ALTER ROLE kut_app WITH LOGIN PASSWORD '<operatör-parolası>';
 GRANT CONNECT ON DATABASE kut TO kut_app;
 ```
+
+Uygulama rolünü sağlayıcı konsolundan değil, burada anlatıldığı gibi SQL ile oluşturun: bazı yönetilen hizmetler konsolda oluşturulan kullanıcılara yönetici rolü verir (örn. Cloud SQL'de `cloudsqlsuperuser`) ve migrasyon bu durumda bilerek durur.
 
 `00002_database_roles.sql` şu yetkileri verir:
 
@@ -88,6 +91,48 @@ GRANT CONNECT ON DATABASE kut TO kut_app;
 - `SELECT, INSERT` (yalnız ekleme): `audit_log, evidence_custody`.
 - `TRUNCATE`, `REFERENCES`, `TRIGGER`, DDL ve başka hiçbir yetki yoktur. Sonradan eklenen
   tablolara `kut_app` yetkisini o tabloyu ekleyen migrasyon açıkça verir.
+
+`00003_role_hardening.sql` şunları ekler: `kut_assert_app_role(rol)` koruması, `kut_platform` rolü ve
+yetkileri, `kut_app` için `tokens`, `msp_customers`, `discovered_hosts` yetkilerinin kaldırılması ile
+`ota_releases` üzerinde yalnız `SELECT`, ve `public` şemasında `CREATE` yetkisinin `PUBLIC` ile
+`kut_app`ten alınması. Koruma, `kut_app` şunlardan biriyse migrasyonu durdurur ve düzeltici ifadeyi
+yazar: süper kullanıcı, `BYPASSRLS`, `CREATEROLE`, `CREATEDB` ya da `REPLICATION`; doğrudan ya da
+dolaylı olarak `kut_admin`, `kut_platform`, bu özelliklerden birine sahip bir rol ya da `pg_` ile
+başlayan bir rolün üyesi; ya da nesne sahibi bir rolün (örn. migrasyon rolü) kendisi veya üyesi.
+Çözüm: `REVOKE <rol> FROM kut_app` ya da
+`ALTER ROLE kut_app NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`.
+
+Yeni kurulum için güvenli üretim sırası (süper kullanıcı bir kez çalıştırır; sonra migrasyon rolünde CREATEROLE ve
+ADMIN OPTION gerekmez):
+
+```sql
+CREATE ROLE kut_admin NOLOGIN;
+CREATE ROLE kut_platform NOLOGIN;
+GRANT kut_admin TO kut_platform;
+CREATE ROLE kut_app NOLOGIN;
+CREATE ROLE kut_owner LOGIN PASSWORD '<operatör-parolası>' NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;
+GRANT kut_admin TO kut_owner;
+ALTER DATABASE kut OWNER TO kut_owner;
+-- PostgreSQL 14 ve 14 veya öncesinden yükseltilmiş kümelerde, kut veritabanına bağlıyken:
+ALTER SCHEMA public OWNER TO kut_owner;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+Bunun yerine migrasyon rolüne `CREATEROLE` verilirse (PostgreSQL 16 ve sonrasında ayrıca
+`GRANT kut_admin TO <migrasyon-rolü> WITH ADMIN OPTION`), migrasyon `kut_platform` rolünü kendisi
+oluşturur. PostgreSQL 16 öncesinde `CREATEROLE` süper kullanıcıya yakındır (`pg_*` rollerini kendine
+verebilir); üretimde verilmemelidir. Hak yoksa migrasyon, çalıştırılacak ifadeyi söyleyen bir hata ile durur.
+
+PostgreSQL 15 öncesinde `public` şemasının sahibi kurulumu yapan süper kullanıcıdır; yalnız sahibi
+`PUBLIC`ten `CREATE` alabilir. Şema sahibi migrasyon rolü değilse migrasyon başarısız olmaz, uyarı verir
+(kutctl ve migrate-on-start uyarıyı stderr'e yazar); şemanın sahibi olarak
+`REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT CREATE ON SCHEMA public TO <migrasyon-rolü>;`
+çalıştırın. PostgreSQL 14 Kasım 2026'da desteğini yitirdi (postgresql.org/support/versioning); 16 veya
+daha yenisi önerilir. 14, yukarıdaki şema sahibi adımıyla çalışmaya devam eder.
+
+Rol migrasyonlarını üretimde geri almayın: roller ve üyelikler küme geneline aittir, diğer veritabanları
+bunlara dayanabilir. `00003` `Down`u yalnız bu veritabanındaki yetkileri geri verir; rolleri silmez.
+`00002` `Down`u `DROP ROLE kut_app` çalıştırır ve başka veritabanlarında yetki varsa başarısız olur.
 
 **Uygulama henüz `kut_app` ile bağlanmaz.** Kiracı bağlamı (her işlemde
 `SET LOCAL app.tenant_id`) henüz bağlanmadı; `FORCE ROW LEVEL SECURITY` altında `kut_app`
@@ -193,6 +238,7 @@ There are two options. They are alternatives, not consecutive steps: after `up` 
 | owner / migration role | The login that runs migrations. It owns every object and is the only role that performs DDL (for example `event_logs` partition upkeep). The operator creates it; suggested name `kut_owner`. |
 | `kut_app` | The application role: `NOSUPERUSER NOBYPASSRLS`, no DDL. Created `NOLOGIN`. |
 | `kut_admin` | Target of the row-level-security bypass policies (`NOLOGIN`); created by the baseline and left unchanged. |
+| `kut_platform` | `NOLOGIN` role for cross-tenant platform operations; a member of `kut_admin`, and the holder of the table privileges. `kut_app` must never be a member. The operator attaches a login. |
 
 No SQL file contains a password. The operator supplies the login:
 
@@ -200,6 +246,8 @@ No SQL file contains a password. The operator supplies the login:
 ALTER ROLE kut_app WITH LOGIN PASSWORD '<operator-password>';
 GRANT CONNECT ON DATABASE kut TO kut_app;
 ```
+
+Create the application role with SQL as described here, not through a provider console: some managed services give console-created users an administrative role (for example `cloudsqlsuperuser` on Cloud SQL), and the migration then stops by design.
 
 `00002_database_roles.sql` grants:
 
@@ -211,6 +259,49 @@ GRANT CONNECT ON DATABASE kut TO kut_app;
 - `SELECT, INSERT` only (append-only) on `audit_log, evidence_custody`.
 - No `TRUNCATE`, `REFERENCES`, `TRIGGER`, DDL or anything else. A table added later gets
   `kut_app` access only if the migration that adds it grants it explicitly.
+
+`00003_role_hardening.sql` adds the `kut_assert_app_role(role)` guard, the `kut_platform` role and its
+privileges, removes `kut_app` access to `tokens`, `msp_customers` and `discovered_hosts`, leaves it
+`SELECT` only on `ota_releases`, and revokes `CREATE` on schema `public` from `PUBLIC` and `kut_app`.
+The guard stops the migration, and prints the statement that fixes it, when `kut_app` is a superuser or has
+`BYPASSRLS`, `CREATEROLE`, `CREATEDB` or `REPLICATION`; is a member, directly or indirectly, of
+`kut_admin`, `kut_platform`, a role with one of those attributes or any role named `pg_*`; or is, or is a
+member of, a role that owns objects (for example the migration role). Fix it with
+`REVOKE <role> FROM kut_app` or
+`ALTER ROLE kut_app NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`.
+
+Safe production sequence for a new installation. A superuser runs this once; the migration role then needs neither CREATEROLE
+nor ADMIN OPTION:
+
+```sql
+CREATE ROLE kut_admin NOLOGIN;
+CREATE ROLE kut_platform NOLOGIN;
+GRANT kut_admin TO kut_platform;
+CREATE ROLE kut_app NOLOGIN;
+CREATE ROLE kut_owner LOGIN PASSWORD '<operator-password>' NOSUPERUSER NOCREATEROLE NOCREATEDB NOBYPASSRLS;
+GRANT kut_admin TO kut_owner;
+ALTER DATABASE kut OWNER TO kut_owner;
+-- PostgreSQL 14, and clusters upgraded from 14 or earlier, connected to the kut database:
+ALTER SCHEMA public OWNER TO kut_owner;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+Alternatively give the migration role `CREATEROLE` (and, on PostgreSQL 16 and later,
+`GRANT kut_admin TO <migration-role> WITH ADMIN OPTION`) and the migration creates `kut_platform` itself.
+Before PostgreSQL 16, `CREATEROLE` is close to superuser (it can hand itself any `pg_*` role) and should
+not be given in production. Without the right the migration stops with an error naming the statement to run.
+
+Before PostgreSQL 15 the schema `public` belongs to the superuser that set up the server, and only its
+owner can take `CREATE` from `PUBLIC`. When the migration role does not own the schema the migration does
+not fail but warns (kutctl and migrate-on-start print the warning to stderr); as the schema owner run
+`REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT CREATE ON SCHEMA public TO <migration-role>;`.
+PostgreSQL 14 reached end of life in November 2026 (postgresql.org/support/versioning); use 16 or newer.
+14 keeps working with the schema-owner step above.
+
+Do not roll role migrations back in production: roles and memberships are cluster-wide and other
+databases may depend on them. The `Down` of `00003` only restores this database's privileges and
+never drops a role. The `Down` of `00002` runs `DROP ROLE kut_app` and fails while other databases
+hold privileges for it.
 
 **The application does not connect as `kut_app` yet.** The tenant context (`SET LOCAL
 app.tenant_id` in every transaction) is not wired, and under `FORCE ROW LEVEL SECURITY`
