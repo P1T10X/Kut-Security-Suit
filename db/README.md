@@ -100,7 +100,7 @@ başlayan bir rolün üyesi; ya da nesne sahibi bir rolün (örn. migrasyon rol�
 Çözüm: `REVOKE <rol> FROM kut_app` ya da
 `ALTER ROLE kut_app NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`.
 
-Güvenli üretim sırası (süper kullanıcı bir kez çalıştırır; sonra migrasyon rolünde CREATEROLE ve
+Yeni kurulum için güvenli üretim sırası (süper kullanıcı bir kez çalıştırır; sonra migrasyon rolünde CREATEROLE ve
 ADMIN OPTION gerekmez):
 
 ```sql
@@ -266,7 +266,7 @@ member of, a role that owns objects (for example the migration role). Fix it wit
 `REVOKE <role> FROM kut_app` or
 `ALTER ROLE kut_app NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`.
 
-Safe production sequence. A superuser runs this once; the migration role then needs neither CREATEROLE
+Safe production sequence for a new installation. A superuser runs this once; the migration role then needs neither CREATEROLE
 nor ADMIN OPTION:
 
 ```sql

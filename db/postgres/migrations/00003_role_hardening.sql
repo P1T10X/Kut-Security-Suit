@@ -28,6 +28,8 @@ AS $fn$
 DECLARE
     r        pg_roles%ROWTYPE;
     offender text;
+    problem  text;
+    fix      text;
 BEGIN
     SELECT * INTO r FROM pg_roles WHERE rolname = role_name;
     IF NOT FOUND THEN
@@ -38,28 +40,40 @@ BEGIN
             role_name, quote_ident(role_name);
     END IF;
 
-    SELECT string_agg(format('REVOKE %I FROM %I', g.rolname, role_name), '; ' ORDER BY g.rolname) INTO offender
+    SELECT string_agg(g.rolname, ', ' ORDER BY g.rolname) INTO offender
       FROM pg_roles g
      WHERE g.oid <> r.oid
        AND pg_has_role(r.oid, g.oid, 'MEMBER')
        AND (g.rolsuper OR g.rolbypassrls OR g.rolcreaterole OR g.rolcreatedb OR g.rolreplication
             OR g.rolname IN ('kut_admin', 'kut_platform')
             OR left(g.rolname, 3) = 'pg_');
-    IF offender IS NOT NULL THEN
-        RAISE EXCEPTION 'role % must not be a member of a privileged role; fix: %', role_name, offender;
+    IF offender IS NULL THEN
+        SELECT string_agg(DISTINCT g.rolname, ', ') INTO offender
+          FROM pg_shdepend d
+          JOIN pg_roles g ON g.oid = d.refobjid
+         WHERE d.refclassid = 'pg_authid'::regclass
+           AND d.deptype = 'o'
+           AND d.dbid IN (0, (SELECT oid FROM pg_database WHERE datname = current_database()))
+           AND pg_has_role(r.oid, g.oid, 'MEMBER');
+        IF offender IS NULL THEN
+            RETURN;
+        END IF;
+        problem := 'is, or is a member of, a role that owns objects';
+    ELSE
+        problem := 'must not be a member of a privileged role';
     END IF;
 
-    SELECT string_agg(DISTINCT g.rolname, ', ') INTO offender
-      FROM pg_shdepend d
-      JOIN pg_roles g ON g.oid = d.refobjid
-     WHERE d.refclassid = 'pg_authid'::regclass
-       AND d.deptype = 'o'
-       AND d.dbid IN (0, (SELECT oid FROM pg_database WHERE datname = current_database()))
-       AND pg_has_role(r.oid, g.oid, 'MEMBER');
-    IF offender IS NOT NULL THEN
-        RAISE EXCEPTION 'role % is, or is a member of, a role that owns objects (%); fix: remove the membership (REVOKE <owner> FROM %) and do not let % own objects',
-            role_name, offender, quote_ident(role_name), role_name;
+    -- Only direct memberships can be revoked, so those are what the fix names.
+    SELECT string_agg(format('REVOKE %I FROM %I', p.rolname, role_name), '; ' ORDER BY p.rolname) INTO fix
+      FROM pg_auth_members m
+      JOIN pg_roles p ON p.oid = m.roleid
+     WHERE m.member = r.oid
+       AND EXISTS (SELECT 1 FROM pg_roles g
+                    WHERE g.rolname = ANY (string_to_array(offender, ', ')) AND pg_has_role(p.oid, g.oid, 'MEMBER'));
+    IF fix IS NULL THEN
+        fix := format('REASSIGN OWNED BY %I TO <migration role>', role_name);
     END IF;
+    RAISE EXCEPTION 'role % % (%); fix: %', role_name, problem, offender, fix;
 END
 $fn$;
 -- +goose StatementEnd
